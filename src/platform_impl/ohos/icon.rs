@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 #[derive(Debug, Clone)]
 pub struct PlatformIcon {
     pub rgba: Vec<u8>,
@@ -54,14 +52,11 @@ pub fn icon_to_status_bar_icon(
 
     let (white, black) = if is_template {
         (
-            RefCell::new(Some(to_monochrome(&scaled_rgba, 255))),
-            RefCell::new(Some(to_monochrome(&scaled_rgba, 0))),
+            Some(to_monochrome(&scaled_rgba, 255)),
+            Some(to_monochrome(&scaled_rgba, 0)),
         )
     } else {
-        (
-            RefCell::new(Some(scaled_rgba.clone())),
-            RefCell::new(Some(scaled_rgba)),
-        )
+        (Some(scaled_rgba.clone()), Some(scaled_rgba))
     };
 
     Ok(openharmony_ability_plugin_statusbar::StatusBarIcon {

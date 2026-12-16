@@ -82,10 +82,10 @@ pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
     // against its `bridgePlugins` factories in configurePlugins(). Without
     // registration, every statusbar/menu bridge call rejects with
     // "Bridge plugin 'ohos.statusbar'/'ohos.menu' is not installed for 'api_lib'".
-    if let Err(e) = app.register_plugin(openharmony_ability_plugin_statusbar::StatusBarBridgePlugin) {
+    if let Err(e) = app.register_plugin(openharmony_ability_plugin_statusbar::StatusBarBridgePlugin::new()) {
         log::error!("[TrayIcon] failed to register StatusBarBridgePlugin: {}", e);
     }
-    if let Err(e) = app.register_plugin(openharmony_ability_plugin_menu::MenuBridgePlugin) {
+    if let Err(e) = app.register_plugin(openharmony_ability_plugin_menu::MenuBridgePlugin::new()) {
         log::error!("[TrayIcon] failed to register MenuBridgePlugin: {}", e);
     }
     // The `.expect`s below are deliberate (the tray-icon#13 review's TI-2
@@ -112,9 +112,11 @@ pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
     }
     // Inject muda's MenuClient (muda does not hold OpenHarmonyApp itself)
     muda::set_menu_client(menu_client);
-    // Register tray-icon's local event channels with plugin-statusbar so
-    // bridge events flow into the channels owned by tray-icon.
-    event::register_statusbar_channels();
+    // Register tray-icon's local event channel with the session-scoped
+    // StatusBarClient so bridge events flow into the channel owned by tray-icon.
+    if let Some(client) = STATUSBAR_CLIENT.get() {
+        event::register_statusbar_channels(client);
+    }
 }
 
 // ─── Last bridge error (diagnostics for fire-and-forget calls) ───────────────
@@ -854,10 +856,10 @@ pub(crate) struct AboutMetadataJson {
     pub(crate) website: Option<String>,
 }
 
-impl From<AboutMetadataJson> for openharmony_ability_plugin_statusbar::StatusBarAboutMetadata {
+impl From<AboutMetadataJson> for openharmony_ability_plugin_menu::AboutMetadataData {
     fn from(meta: AboutMetadataJson) -> Self {
-        use openharmony_ability_plugin_statusbar::StatusBarAboutMetadata;
-        StatusBarAboutMetadata {
+        use openharmony_ability_plugin_menu::AboutMetadataData;
+        AboutMetadataData {
             name: meta.name,
             version: meta.version,
             short_version: meta.short_version,
@@ -948,9 +950,7 @@ fn build_item_options(
 
     if selected.is_some() || icon_rgba.is_some() {
         Some(StatusBarMenuItemOptions {
-            icon: None,
             selected,
-            selected_icon: None,
             icon_rgba,
             icon_width,
             icon_height,

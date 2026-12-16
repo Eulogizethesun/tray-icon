@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::thread;
 
-use openharmony_ability_plugin_statusbar::StatusBarClickEvent;
+use openharmony_ability_plugin_statusbar::{StatusBarClickEvent, StatusBarClient};
 
 use super::MENU_METADATA;
 
@@ -28,10 +28,11 @@ static EVENT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static TRAY_ID: RwLock<Option<TrayIconId>> = RwLock::new(None);
 
 // ─── Local event channels (owned by tray-icon) ──────────────────────────────
-// tray-icon owns the ICON_CLICK_CHANNEL / MENU_CLICK_CHANNEL. The Senders are
-// registered with plugin-statusbar (via register_icon_click_sender /
-// register_menu_click_sender) so on_main_thread_event forwards decoded events
-// here. start_event_forward_thread consumes from the local receivers.
+// tray-icon owns the ICON_CLICK_CHANNEL / MENU_CLICK_CHANNEL. The
+// MENU_CLICK_CHANNEL sender is installed on the session-scoped StatusBarClient
+// (via set_event_sender) so bridge-delivered icon and menu clicks both arrive
+// there; start_event_forward_thread splits them by variant. ICON_CLICK_CHANNEL
+// remains for test-simulated icon clicks (send_icon_click).
 
 static ICON_CLICK_CHANNEL: Lazy<(Sender<StatusBarClickEvent>, Receiver<StatusBarClickEvent>)> =
     Lazy::new(crossbeam_channel::unbounded);
@@ -56,11 +57,16 @@ pub fn menu_click_receiver() -> &'static Receiver<StatusBarClickEvent> {
     &MENU_CLICK_CHANNEL.1
 }
 
-/// Registers tray-icon's channel senders with plugin-statusbar so bridge events
-/// are forwarded into the local channels. Called from set_ohos_app at startup.
-pub fn register_statusbar_channels() {
-    openharmony_ability_plugin_statusbar::register_icon_click_sender(ICON_CLICK_CHANNEL.0.clone());
-    openharmony_ability_plugin_statusbar::register_menu_click_sender(MENU_CLICK_CHANNEL.0.clone());
+/// Registers tray-icon's channel sender with the session-scoped StatusBarClient
+/// so bridge events are forwarded into the local channel. Called from
+/// set_ohos_app at startup.
+pub fn register_statusbar_channels(client: &StatusBarClient) {
+    if let Err(e) = client.set_event_sender(MENU_CLICK_CHANNEL.0.clone()) {
+        log::warn!(
+            "[TrayIcon] failed to register statusbar event sender: {}",
+            e
+        );
+    }
 }
 
 pub fn register_tray_id(id: TrayIconId) {
@@ -95,6 +101,11 @@ pub fn start_event_forward_thread() {
                 },
                 recv(menu_receiver) -> event => {
                     if let Ok(status_bar_event) = event {
+                        if matches!(status_bar_event, StatusBarClickEvent::IconClick { .. }) {
+                            let tray_event = convert_icon_click(status_bar_event);
+                            TrayIconEvent::send(tray_event);
+                            continue;
+                        }
                         let raw_code = match &status_bar_event {
                             StatusBarClickEvent::MenuClick { menu_code } => menu_code.clone(),
                             _ => String::new(),
