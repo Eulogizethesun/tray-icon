@@ -188,8 +188,8 @@ mod tests {
             height: 2,
         };
         let result = icon_to_status_bar_icon(&icon, true).unwrap();
-        let white = result.white.borrow().clone().unwrap();
-        let black = result.black.borrow().clone().unwrap();
+        let white = result.white.clone().unwrap();
+        let black = result.black.clone().unwrap();
         // White version: all RGB=255, alpha thresholded to 255
         assert_eq!(white[0], 255); assert_eq!(white[1], 255); assert_eq!(white[2], 255); assert_eq!(white[3], 255);
         assert_eq!(white[4], 255); assert_eq!(white[5], 255); assert_eq!(white[6], 255); assert_eq!(white[7], 255);
@@ -208,8 +208,8 @@ mod tests {
             height: 2,
         };
         let result = icon_to_status_bar_icon(&icon, false).unwrap();
-        let white = result.white.borrow().clone().unwrap();
-        let black = result.black.borrow().clone().unwrap();
+        let white = result.white.clone().unwrap();
+        let black = result.black.clone().unwrap();
         // Both should be the original image
         assert_eq!(white, black);
         assert_eq!(white, icon.rgba);
@@ -295,7 +295,7 @@ mod tests {
         };
         let result = icon_to_status_bar_icon(&icon, false).unwrap();
         assert_eq!(result.size, 256);
-        let white = result.white.borrow().clone().unwrap();
+        let white = result.white.clone().unwrap();
         // Scaled to 256x256
         assert_eq!(white.len(), 256 * 256 * 4);
     }
@@ -311,7 +311,7 @@ mod tests {
         };
         let result = icon_to_status_bar_icon(&icon, false).unwrap();
         assert_eq!(result.size, 32);
-        let white = result.white.borrow().clone().unwrap();
+        let white = result.white.clone().unwrap();
         assert_eq!(white.len(), 32 * 32 * 4);
     }
 }

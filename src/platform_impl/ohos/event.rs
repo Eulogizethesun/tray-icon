@@ -52,14 +52,17 @@ pub fn send_icon_click(click_type: String) {
         .send(StatusBarClickEvent::IconClick { click_type });
 }
 
-/// Returns the menu-click event receiver (consumed by the event-forward thread).
+/// Returns the bridge-event receiver carrying both status-bar icon clicks and
+/// menu clicks (consumed by the event-forward thread).
 pub fn menu_click_receiver() -> &'static Receiver<StatusBarClickEvent> {
     &MENU_CLICK_CHANNEL.1
 }
 
 /// Registers tray-icon's channel sender with the session-scoped StatusBarClient
 /// so bridge events are forwarded into the local channel. Called from
-/// set_ohos_app at startup.
+/// set_ohos_app at startup; like `set_ohos_app`, this binds only the first
+/// session (the sender cannot be re-registered after that session closes
+/// because `set_ohos_app` is process-global).
 pub fn register_statusbar_channels(client: &StatusBarClient) {
     if let Err(e) = client.set_event_sender(MENU_CLICK_CHANNEL.0.clone()) {
         log::warn!(

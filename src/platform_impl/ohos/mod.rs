@@ -44,6 +44,18 @@ pub(crate) struct MenuMetadata {
     pub flat_ids: Vec<String>,
 }
 
+/// Wires tray-icon's process-global OHOS state to the first bridge session:
+/// registers the statusbar/menu bridge plugins, creates the
+/// `StatusBarClient`/`MenuClient`, injects muda's client and installs the
+/// event sender.
+///
+/// Single-session limitation: the app handle and clients live in
+/// process-global `OnceCell`s, and the event sender is installed on the first
+/// session's statusbar/menu client, so only the first session is bound. If that
+/// Ability session is destroyed and a new session starts in the same process,
+/// `set_ohos_app` returns early (first registration wins) and the stored
+/// clients stay bound to the first session, so later tray calls/click events
+/// fail or are lost; recreate the tray in a fresh process.
 pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
     // First registration stays authoritative (NG4 one-app-per-process,
     // design D14 S42): a second call means someone re-ran tray init for
@@ -51,10 +63,11 @@ pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
     // redo the wiring below (plugin registration, client construction, muda
     // injection, event-channel registration). Note this does NOT save SCB
     // clientProxyMap slots: nothing in the skipped path performs a bridge
-    // round trip (the client constructors are pure local handle-taking,
-    // `app.bridge()`), and the system-side clientProxyMap is populated per
-    // pid at ArkTS addToStatusBar — exhausted by zombie pids from killed
-    // processes, not by repeated Rust-side init.
+    // round trip (the client constructors only look up the registered plugin
+    // and bind the active session handle through `with_active_bridge_session`),
+    // and the system-side clientProxyMap is populated per pid at ArkTS
+    // addToStatusBar — exhausted by zombie pids from killed processes, not by
+    // repeated Rust-side init.
     if OHOS_APP.get().is_some() {
         log::warn!(
             "[TrayIcon] duplicate set_ohos_app ignored (first registration stays authoritative)"
@@ -1301,8 +1314,8 @@ mod tests {
         attrs.icon_is_template = true;
 
         let item = build_item_from_attrs(&attrs).unwrap();
-        let white = item.icons.white.borrow().clone().unwrap();
-        let black = item.icons.black.borrow().clone().unwrap();
+        let white = item.icons.white.clone().unwrap();
+        let black = item.icons.black.clone().unwrap();
 
         // Template mode: white and black should differ
         assert_ne!(white, black);
@@ -1328,8 +1341,8 @@ mod tests {
         attrs.icon_is_template = false;
 
         let item = build_item_from_attrs(&attrs).unwrap();
-        let white = item.icons.white.borrow().clone().unwrap();
-        let black = item.icons.black.borrow().clone().unwrap();
+        let white = item.icons.white.clone().unwrap();
+        let black = item.icons.black.clone().unwrap();
 
         // Not template: white and black should be the same original image
         assert_eq!(white, black);
