@@ -145,12 +145,12 @@ pub use self::tray_icon_id::TrayIconId;
 /// This must be called before creating any tray icons on OpenHarmony.
 /// Tauri calls this automatically during app initialization.
 ///
-/// First registration wins: the app slot is claimed once per process (an
-/// atomic check-and-claim ahead of plugin registration), and any later call —
-/// whether it passes the same `OpenHarmonyApp` again or a different one — is
-/// ignored with a warning; the first registration stays authoritative for the
-/// process lifetime. The duplicate guard does not compare app identity, so a
-/// same-app re-entry warns the same way a different-app call does.
+/// Each call binds tray-icon to the currently active bridge session: the
+/// stored app and clients are replaced, and the event sender is installed on
+/// the new session's statusbar client. If the Ability session is later
+/// destroyed and recreated in the same process, the next tray operation
+/// rebuilds the clients from the stored app and re-installs the sender, so
+/// the tray keeps working across Ability recreation without another host call.
 #[cfg(target_env = "ohos")]
 pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
     platform_impl::set_ohos_app(app);

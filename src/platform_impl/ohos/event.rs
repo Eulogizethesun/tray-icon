@@ -60,9 +60,9 @@ pub fn menu_click_receiver() -> &'static Receiver<StatusBarClickEvent> {
 
 /// Registers tray-icon's channel sender with the session-scoped StatusBarClient
 /// so bridge events are forwarded into the local channel. Called from
-/// set_ohos_app at startup; like `set_ohos_app`, this binds only the first
-/// session (the sender cannot be re-registered after that session closes
-/// because `set_ohos_app` is process-global).
+/// `set_ohos_app` and again whenever a client is rebuilt for a new Ability
+/// session, because `StatusBarBridgePlugin` clears the sender when the session
+/// is destroyed.
 pub fn register_statusbar_channels(client: &StatusBarClient) {
     if let Err(e) = client.set_event_sender(MENU_CLICK_CHANNEL.0.clone()) {
         log::warn!(
