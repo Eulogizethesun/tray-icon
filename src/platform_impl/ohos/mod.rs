@@ -5,7 +5,6 @@ pub(crate) use icon::PlatformIcon;
 pub use event::send_icon_click;
 
 use crate::{TrayIconAttributes, TrayIconId};
-use once_cell::sync::OnceCell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
@@ -18,8 +17,8 @@ use openharmony_ability_plugin_statusbar::{
     StatusBarSubMenuItem,
 };
 
-static OHOS_APP: OnceCell<openharmony_ability::OpenHarmonyApp> = OnceCell::new();
-static STATUSBAR_CLIENT: OnceCell<StatusBarClient> = OnceCell::new();
+static OHOS_APP: Mutex<Option<openharmony_ability::OpenHarmonyApp>> = Mutex::new(None);
+static STATUSBAR_CLIENT: Mutex<Option<StatusBarClient>> = Mutex::new(None);
 
 /// Process-level "a tray is currently registered with the status bar" mirror.
 /// OHOS allows only one status-bar tray per ability (a second addToStatusBar
@@ -44,77 +43,69 @@ pub(crate) struct MenuMetadata {
     pub flat_ids: Vec<String>,
 }
 
+/// Registers the statusbar/menu bridge plugins once per native module.
+///
+/// The Rust-side bridge plugins must be registered BEFORE creating the clients
+/// that dispatch calls through them. `register_plugin` populates the native
+/// module's bridge-plugin declarations, which the ArkTS BridgeHost matches
+/// against its `bridgePlugins` factories in configurePlugins(). Without
+/// registration, every statusbar/menu bridge call rejects with
+/// "Bridge plugin 'ohos.statusbar'/'ohos.menu' is not installed for 'api_lib'".
+/// A native module can outlive one UIAbility instance, so repeated
+/// `set_ohos_app` calls skip plugins that are already registered instead of
+/// failing with "already registered".
+fn ensure_bridge_plugins_registered(app: &openharmony_ability::OpenHarmonyApp) {
+    if !matches!(
+        app.registered_plugin::<openharmony_ability_plugin_statusbar::StatusBarBridgePlugin>(),
+        Ok(Some(_))
+    ) {
+        if let Err(e) =
+            app.register_plugin(openharmony_ability_plugin_statusbar::StatusBarBridgePlugin::new())
+        {
+            log::error!("[TrayIcon] failed to register StatusBarBridgePlugin: {}", e);
+        }
+    }
+    if !matches!(
+        app.registered_plugin::<openharmony_ability_plugin_menu::MenuBridgePlugin>(),
+        Ok(Some(_))
+    ) {
+        if let Err(e) =
+            app.register_plugin(openharmony_ability_plugin_menu::MenuBridgePlugin::new())
+        {
+            log::error!("[TrayIcon] failed to register MenuBridgePlugin: {}", e);
+        }
+    }
+}
+
+/// Wires tray-icon's OHOS state to the current bridge session: registers the
+/// statusbar/menu bridge plugins once per native module, creates a
+/// `StatusBarClient`/`MenuClient` bound to the active session, injects muda's
+/// client (with the app, so muda can rebuild its own client for later
+/// sessions) and installs the event sender on the session-scoped
+/// statusbar client.
+///
+/// A native module can outlive one UIAbility instance. Each call replaces the
+/// stored app and both clients for the active session. If the Ability session
+/// is later destroyed and recreated in the same process without another call,
+/// the next tray/menu operation rebuilds its client lazily from the stored app
+/// and re-installs the event sender on the new session state.
 pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
-    // First registration stays authoritative (NG4 one-app-per-process,
-    // design D14 S42): a second call means someone re-ran tray init for
-    // another UIAbility instance — return early so the duplicate does not
-    // redo the wiring below (plugin registration, client construction, muda
-    // injection, event-channel registration). Note this does NOT save SCB
-    // clientProxyMap slots: nothing in the skipped path performs a bridge
-    // round trip (the client constructors are pure local handle-taking,
-    // `app.bridge()`), and the system-side clientProxyMap is populated per
-    // pid at ArkTS addToStatusBar — exhausted by zombie pids from killed
-    // processes, not by repeated Rust-side init.
-    if OHOS_APP.get().is_some() {
-        log::warn!(
-            "[TrayIcon] duplicate set_ohos_app ignored (first registration stays authoritative)"
-        );
-        return;
-    }
-    // Claim the app slot BEFORE any wiring: `OnceLock::set` is the atomic
-    // check-and-claim, so the loser of a concurrent first-call exits here —
-    // before plugin registration (whose "already registered" Err would log a
-    // misleading error for what is actually a benign duplicate) and before
-    // client construction. The `.get()` guard above stays as the fast path
-    // with the clearer message for the common sequential-duplicate case.
-    // A lost race is warn + early return (design D14 S42, openspec
-    // multi-uiability-windows) so a stray concurrent re-init cannot take
-    // down the whole process — the first registration stays authoritative,
-    // and the loser must not re-run the wiring below (plugin registration,
-    // client construction, muda injection, event-channel registration).
-    if OHOS_APP.set(app.clone()).is_err() {
-        log::warn!("[TrayIcon] OHOS_APP already set — ignoring duplicate set_ohos_app (first registration stays authoritative)");
-        return;
-    }
-    // Register the Rust-side bridge plugins BEFORE creating the clients that
-    // dispatch calls through them. `register_plugin` populates the native
-    // module's bridge-plugin declarations, which the ArkTS BridgeHost matches
-    // against its `bridgePlugins` factories in configurePlugins(). Without
-    // registration, every statusbar/menu bridge call rejects with
-    // "Bridge plugin 'ohos.statusbar'/'ohos.menu' is not installed for 'api_lib'".
-    if let Err(e) = app.register_plugin(openharmony_ability_plugin_statusbar::StatusBarBridgePlugin) {
-        log::error!("[TrayIcon] failed to register StatusBarBridgePlugin: {}", e);
-    }
-    if let Err(e) = app.register_plugin(openharmony_ability_plugin_menu::MenuBridgePlugin) {
-        log::error!("[TrayIcon] failed to register MenuBridgePlugin: {}", e);
-    }
+    ensure_bridge_plugins_registered(&app);
     // The `.expect`s below are deliberate (the tray-icon#13 review's TI-2
     // proposal to soften them into log+return was rejected): with no bridge
     // session the process is in an init-order misuse state that has no sane
-    // recovery, and a loud abort is the honest failure mode. If they are
-    // ever softened anyway, the client construction MUST move above the
-    // `OHOS_APP.set` claim: a failure after the claim leaves the slot
-    // claimed without wiring, and a `OnceLock` claim cannot be rolled
-    // back — every later set_ohos_app would then take the "already set"
-    // early return with no client ever constructed.
+    // recovery, and a loud abort is the honest failure mode.
     let statusbar_client = StatusBarClient::new(&app)
         .expect("Failed to create StatusBarClient");
     let menu_client = openharmony_ability_plugin_menu::MenuClient::new(&app)
         .expect("Failed to create MenuClient");
-    // Unreachable in practice — OHOS_APP was claimed at the top of this
-    // function, so any competing caller already returned there; kept
-    // defensive (same S42 hardening). Only this `.set()` path is
-    // panic-free: the two `.expect`s above still panic when no bridge
-    // session is active (uninitialized / misuse scenarios).
-    if STATUSBAR_CLIENT.set(statusbar_client).is_err() {
-        log::warn!("[TrayIcon] STATUSBAR_CLIENT already set — keeping the first client");
-        return;
-    }
-    // Inject muda's MenuClient (muda does not hold OpenHarmonyApp itself)
-    muda::set_menu_client(menu_client);
-    // Register tray-icon's local event channels with plugin-statusbar so
-    // bridge events flow into the channels owned by tray-icon.
-    event::register_statusbar_channels();
+    *OHOS_APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app.clone());
+    // Inject muda's MenuClient (muda does not own the app lifecycle itself).
+    muda::set_menu_client(app, menu_client);
+    // Register tray-icon's local event channel with the session-scoped
+    // StatusBarClient so bridge events flow into the channel owned by tray-icon.
+    event::register_statusbar_channels(&statusbar_client);
+    *STATUSBAR_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(statusbar_client);
 }
 
 // ─── Last bridge error (diagnostics for fire-and-forget calls) ───────────────
@@ -136,17 +127,45 @@ fn record_bridge_error(op: &str, err: &impl std::fmt::Display) {
     *LAST_BRIDGE_ERROR.lock().unwrap() = Some(format!("{}: {}", op, err));
 }
 
+/// Returns the StatusBarClient bound to the currently active bridge session.
+///
+/// When the stored client belongs to a session that has since been destroyed
+/// (`AbilityDestroyed` closes its runtime and retires its plugin state), the
+/// client is rebuilt from the stored `OpenHarmonyApp` and tray-icon's event
+/// sender is installed on the new session state before the client is returned.
+fn active_statusbar_client() -> std::result::Result<StatusBarClient, String> {
+    let mut slot = STATUSBAR_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = slot.as_ref() {
+        if client.is_active() {
+            return Ok(client.clone());
+        }
+    }
+    let app = OHOS_APP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| "STATUSBAR_CLIENT not initialized".to_string())?;
+    match StatusBarClient::new(&app) {
+        Ok(client) => {
+            event::register_statusbar_channels(&client);
+            *slot = Some(client.clone());
+            Ok(client)
+        }
+        Err(e) => Err(format!("no active statusbar session ({e})")),
+    }
+}
+
 /// Runs `f` with the StatusBarClient on the calling (worker) thread. A missing
-/// client is recorded as a bridge error instead of panicking: a panicking
-/// worker thread dies permanently and silently drops every subsequent tray
-/// bridge call.
+/// client or inactive session is recorded as a bridge error instead of
+/// panicking: a panicking worker thread dies permanently and silently drops
+/// every subsequent tray bridge call.
 fn with_statusbar_client(op: &str, f: impl FnOnce(&StatusBarClient)) {
-    match STATUSBAR_CLIENT.get() {
-        Some(client) => f(client),
-        None => {
-            log::error!("[TrayIcon] {} skipped: STATUSBAR_CLIENT not initialized", op);
+    match active_statusbar_client() {
+        Ok(client) => f(&client),
+        Err(reason) => {
+            log::error!("[TrayIcon] {} skipped: {}", op, reason);
             *LAST_BRIDGE_ERROR.lock().unwrap() =
-                Some(format!("{}: STATUSBAR_CLIENT not initialized", op));
+                Some(format!("{}: {}", op, reason));
         }
     }
 }
@@ -854,10 +873,10 @@ pub(crate) struct AboutMetadataJson {
     pub(crate) website: Option<String>,
 }
 
-impl From<AboutMetadataJson> for openharmony_ability_plugin_statusbar::StatusBarAboutMetadata {
+impl From<AboutMetadataJson> for openharmony_ability_plugin_menu::AboutMetadataData {
     fn from(meta: AboutMetadataJson) -> Self {
-        use openharmony_ability_plugin_statusbar::StatusBarAboutMetadata;
-        StatusBarAboutMetadata {
+        use openharmony_ability_plugin_menu::AboutMetadataData;
+        AboutMetadataData {
             name: meta.name,
             version: meta.version,
             short_version: meta.short_version,
@@ -948,9 +967,7 @@ fn build_item_options(
 
     if selected.is_some() || icon_rgba.is_some() {
         Some(StatusBarMenuItemOptions {
-            icon: None,
             selected,
-            selected_icon: None,
             icon_rgba,
             icon_width,
             icon_height,
@@ -1301,8 +1318,8 @@ mod tests {
         attrs.icon_is_template = true;
 
         let item = build_item_from_attrs(&attrs).unwrap();
-        let white = item.icons.white.borrow().clone().unwrap();
-        let black = item.icons.black.borrow().clone().unwrap();
+        let white = item.icons.white.clone().unwrap();
+        let black = item.icons.black.clone().unwrap();
 
         // Template mode: white and black should differ
         assert_ne!(white, black);
@@ -1328,8 +1345,8 @@ mod tests {
         attrs.icon_is_template = false;
 
         let item = build_item_from_attrs(&attrs).unwrap();
-        let white = item.icons.white.borrow().clone().unwrap();
-        let black = item.icons.black.borrow().clone().unwrap();
+        let white = item.icons.white.clone().unwrap();
+        let black = item.icons.black.clone().unwrap();
 
         // Not template: white and black should be the same original image
         assert_eq!(white, black);
